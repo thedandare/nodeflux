@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -5,17 +6,30 @@ import 'package:flutter/services.dart';
 import 'package:nodeflux/nodeflux.dart';
 
 import 'agent_node.dart';
+import 'annotations.dart';
 import 'demo_flow.dart';
+import 'firestore_node_templates.dart';
+import 'firestore_workspace_store.dart';
 import 'run_simulator.dart';
+import 'templates_page.dart';
+import 'package:flutter_web_plugins/flutter_web_plugins.dart';
 
-void main() => runApp(const NodefluxDemo());
+void main() async {
+  usePathUrlStrategy();
+  WidgetsFlutterBinding.ensureInitialized();
+  final store = await FirestoreWorkspaceStore.connect();
+  unawaited(mirrorNodeTemplates(templates));
+  runApp(NodefluxDemo(workspaceStore: store));
+}
 
 class NodefluxDemo extends StatefulWidget {
   const NodefluxDemo({
     super.key,
     this.stepDelay = const Duration(milliseconds: 300),
+    this.workspaceStore,
   });
   final Duration stepDelay;
+  final WorkspaceStore? workspaceStore;
 
   @override
   State<NodefluxDemo> createState() => _NodefluxDemoState();
@@ -40,6 +54,7 @@ class _NodefluxDemoState extends State<NodefluxDemo> {
     ),
     home: EditorPage(
       stepDelay: widget.stepDelay,
+      workspaceStore: widget.workspaceStore,
       onToggleTheme: () => setState(() {
         // In system mode the effective brightness is the platform's.
         final dark =
@@ -57,9 +72,11 @@ class EditorPage extends StatefulWidget {
     super.key,
     required this.stepDelay,
     required this.onToggleTheme,
+    this.workspaceStore,
   });
   final Duration stepDelay;
   final VoidCallback onToggleTheme;
+  final WorkspaceStore? workspaceStore;
 
   @override
   State<EditorPage> createState() => _EditorPageState();
@@ -74,6 +91,8 @@ class _EditorPageState extends State<EditorPage> {
   bool animate = true, injectErrors = false, running = false;
   bool guides = true, grid = false;
   int _ids = 100;
+  StreamSubscription<Map<String, dynamic>>? _remote;
+  StreamSubscription<void>? _remoteTemplates;
 
   @override
   void initState() {
@@ -81,6 +100,35 @@ class _EditorPageState extends State<EditorPage> {
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => canvasKey.currentState?.fitView(),
     );
+    unawaited(_restore());
+  }
+
+  @override
+  void dispose() {
+    _remote?.cancel();
+    _remoteTemplates?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _restore() async {
+    final store = widget.workspaceStore;
+    if (store == null) return;
+    final saved = await store.read();
+    if (saved != null && mounted) _applyRemote(saved);
+    _remote = store.watch().listen((w) {
+      if (mounted) _applyRemote(w);
+    });
+    _remoteTemplates = watchNodeTemplates(
+      templates,
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
+  }
+
+  void _applyRemote(Map<String, dynamic> json) {
+    controller.loadJson(json.cast<String, Object?>(), portTypes: portTypes);
+    canvasKey.currentState?.fitView();
   }
 
   Future<void> _run() async {
@@ -135,6 +183,98 @@ class _EditorPageState extends State<EditorPage> {
     } else {
       _toast('Select a sub-flow node to open (or double-click it)');
     }
+  }
+
+  Future<void> _edit() async {
+    final sel = controller.selectedNodes;
+    final node = sel.length == 1 ? controller.node(sel.single) : null;
+    if (node == null) {
+      _toast('Select one node to edit');
+      return;
+    }
+    final label = TextEditingController(text: node.label);
+    final data = TextEditingController(
+      text: node.data == null
+          ? ''
+          : const JsonEncoder.withIndent('  ').convert(node.data),
+    );
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Edit ${node.type}'),
+        content: SizedBox(
+          width: 480,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                key: const Key('edit-label'),
+                controller: label,
+                decoration: const InputDecoration(
+                  labelText: 'Label',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('edit-data'),
+                controller: data,
+                maxLines: 10,
+                decoration: const InputDecoration(
+                  labelText: 'Data (JSON)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    Object? parsed;
+    if (data.text.trim().isNotEmpty) {
+      try {
+        parsed = jsonDecode(data.text);
+      } catch (_) {
+        _toast('✕ Data is not valid JSON');
+        return;
+      }
+    }
+    final name = label.text.trim();
+    controller.updateNode(
+      node.copyWith(
+        label: name.isEmpty ? node.label : name,
+        data: parsed,
+      ),
+    );
+    unawaited(_persist());
+  }
+
+  Future<void> _editTemplates() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => TemplatesPage(templates: templates),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _persist() async {
+    final store = widget.workspaceStore;
+    if (store == null) return;
+    await store.write(controller.toJson());
   }
 
   void _autoLayout() {
@@ -357,6 +497,16 @@ class _EditorPageState extends State<EditorPage> {
                         TextButton(
                           onPressed: _openSelected,
                           child: const Text('Open'),
+                        ),
+                        TextButton.icon(
+                          onPressed: _edit,
+                          icon: const Icon(Icons.edit_outlined),
+                          label: const Text('Edit'),
+                        ),
+                        TextButton.icon(
+                          onPressed: _editTemplates,
+                          icon: const Icon(Icons.tune),
+                          label: const Text('Templates'),
                         ),
                       ],
                     ),
